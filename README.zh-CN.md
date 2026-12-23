@@ -1,123 +1,70 @@
-# mcp-local-tunnel
+# MCP Local Tunnel · Go 1.0
 
-[English](README.md) · 简体中文
+[English](README.md) · 简体中文 · [运维手册](docs/operations.md) · [本地实测](docs/measurements.md)
 
-**一个让外网客户端访问内网 MCP 工具的自托管网关。** 在外网可达的主机上运行 Relay，在内网 MCP 服务旁运行 Agent。Agent 主动建立 WebSocket 连接，内网无需开放入站端口。外网客户端通过标准 Streamable HTTP 发现和调用工具。
+在自托管网关上按需开放内网 MCP 工具、提示词和资源。Relay、Agent 和演示服务共用一个原生可执行文件，管理台内嵌在 Relay 中。运行网关无需安装 Node.js、Go 或数据库。自行接入的上游程序仍可能依赖各自的运行环境。
 
 ```mermaid
 flowchart LR
-    C[MCP Client] -->|HTTPS /mcp| R[Relay]
-    A[Agent] -->|WSS /ws| R
-    A -->|Streamable HTTP| H[HTTP MCP Server]
-    A -->|stdio| S[Local MCP Process]
+  Client -->|Streamable HTTP · HTTPS| Relay
+  Agent -->|outbound WSS| Relay
+  Agent -->|stdio| Process
+  Agent -->|HTTP / SSE| Server
 ```
 
-一个 Agent 可以连接多个 HTTP 和 stdio 服务。每个客户端使用独立的 API Key，按授权范围查看和调用工具。使用静态凭据时，无需数据库、浏览器登录或外部身份服务。
+本分支完全重写了 TypeScript 版本。请同时更新两端，重新生成凭据并配置权限。[旧分支](https://github.com/xzzpig/mcp-local-tunnel/tree/feat/self-hosted-gateway)保留原配置和 OAuth 代理实现。
 
-## 在一台机器上跑通示例
+## 本机快速体验
 
-[Relay 配置](examples/gateway/relay.json)和 [Agent 配置](examples/gateway/agent.json)示例只开放一个工具 `screenshot`。示例假设你**已有**运行在 `http://127.0.0.1:8000/mcp` 的 MCP 服务。`windows` 和 `cua` 分别是设备和服务的标识，示例不限操作系统。使用其他服务时，请修改 Agent 中的 URL 和 Relay 授权列表 `allow` 中的原始工具名。
+在 [Actions](https://github.com/xzzpig/mcp-local-tunnel/actions/workflows/ci.yaml) 成功运行的记录中下载 `native-gateway` 构建产物。按系统选择 linux、darwin（macOS）或 windows，按 CPU 选择 amd64（Intel/AMD）或 arm64（含 Apple Silicon）。将文件重命名为 `tunnel` 或 `tunnel.exe`，Unix 系统执行 `chmod +x ./tunnel`。也可使用 [go.mod](go.mod) 指定的 Go 版本，在仓库根目录执行 `go build -o tunnel .` 从源码构建。
 
-### 1. 从本仓库构建
-
-建议使用 Node.js 24 LTS 和 npm。上游 npm 包和容器镜像未包含本分支的网关扩展。以下命令适用于 Bash。
+在第一个终端创建包含随机凭据的独立目录，随后启动 Relay。在 PowerShell 中请把 `./tunnel` 换成 `.\\tunnel.exe`。
 
 ```sh
-git clone --branch feat/self-hosted-gateway https://github.com/xzzpig/mcp-local-tunnel.git
-cd mcp-local-tunnel
-npm ci
-npm run build
+./tunnel init
+./tunnel relay -config tunnel.local/relay.json
 ```
 
-### 2. 启动 Relay 和 Agent
-
-在仓库根目录的**同一个终端**中依次执行下列命令。设备和客户端各用一份随机凭据。提示输入 `CUA_TOKEN` 时，填入本地 MCP 服务已有的令牌。如果本地服务无需认证，删除 Agent 配置中的 `headers`，并跳过输入令牌的两行命令。
+在同一工作目录打开第二个终端，启动 Agent。
 
 ```sh
-device_key=$(openssl rand -hex 32)
-client_key=$(openssl rand -hex 32)
-read -rs -p 'CUA_TOKEN> ' upstream_key
-printf '\n'
-
-WINDOWS_AGENT_TOKEN="$device_key" PI_CLIENT_TOKEN="$client_key" \
-  node dist/index.js relay --config examples/gateway/relay.json &
-relay_pid=$!
-
-WINDOWS_AGENT_TOKEN="$device_key" CUA_TOKEN="$upstream_key" \
-  node dist/index.js agent --config examples/gateway/agent.json &
-agent_pid=$!
+./tunnel agent -config tunnel.local/agent.json
 ```
 
-### 3. 验证工具发现
+1. 打开[管理台](http://127.0.0.1:3000/)，输入 `tunnel.local/relay.json` 中的 `admin` 值。确认设备与服务页中的 `home/demo` 已上线。
+2. 在 MCP 客户端选择 Streamable HTTP，地址填 `http://127.0.0.1:3000/mcp/home/demo`。请求头为 `Authorization: Bearer <key>`，将 `<key>` 换成同一文件中的 `clients.assistant.token`。不要给客户端分发管理密钥或设备密钥。
+3. 用空参数 `{}` 调用 `hello`，应收到 `Hello from the private network`。在两个终端分别按 Ctrl+C 即可停止。演示配置记录了可执行文件的绝对路径，移动文件后需同步更新。
 
-等 Agent 输出已注册的工具后，执行下面的请求。它只列出工具，不会触发截图。
+## 路由与授权
 
-```sh
-curl -sS http://127.0.0.1:3000/mcp/windows/cua \
-  -H "Authorization: Bearer $client_key" \
-  -H 'Content-Type: application/json' \
-  -H 'Accept: application/json, text/event-stream' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
-```
-
-预期在 `result.tools` 中看到 `screenshot`。在 MCP 客户端中选择 Streamable HTTP，填写同一 URL，并在每次请求中用 Bearer 认证传入客户端密钥。测试结束后，可停止两个进程。
-
-```sh
-kill "$agent_pid" "$relay_pid"
-unset device_key client_key upstream_key agent_pid relay_pid
-```
-
-## 选择客户端入口
-
-工具名由访问路径决定。其他设备上线或离线时，已有工具的名称保持不变。
-
-| 访问路径 | 授权范围内可见的工具 | 工具名示例 |
+| 入口 | 演示工具名 | 范围 |
 | --- | --- | --- |
-| `/mcp` | 所有设备 | `windows__cua__screenshot` |
-| `/mcp/windows` | 指定设备 | `cua__screenshot` |
-| `/mcp/windows/cua` | 指定服务 | `screenshot` |
+| `/mcp` | `home__demo__hello` | 所有已授权设备 |
+| `/mcp/home` | `demo__hello` | 指定设备 |
+| `/mcp/home/demo` | `hello` | 指定服务 |
+| `/mcp/groups/desk` | `home__demo__hello` | 客户端与分组授权的交集 |
 
-## 配置访问权限
+规则格式为 `设备/服务/原始工具名`，每一段可使用 `*`。最后一段的 `*` 只匹配工具。若需开放服务的全部资源或提示词，分别授权 `home/demo/@resources` 或 `home/demo/@prompts`。别名只改变对外名称。[示例 Relay](examples/relay.yaml) 把 `hello` 改名为 `greet`，自动生成的演示配置保留 `hello`。
 
-Relay 在 `tools/list` 和 `tools/call` 时都会检查 `allow`。规则格式为 `设备/服务/原始工具名`，每一段都可以单独写成 `*`。空数组不授予任何工具。下面的 Relay 配置只允许一个客户端截图，另一个客户端可以使用该服务的全部工具。
+## 配对内网设备
 
-```json
-{
-  "mode": "relay",
-  "host": "127.0.0.1",
-  "agents": {
-    "windows": {"token": "${WINDOWS_AGENT_TOKEN}"}
-  },
-  "clients": {
-    "viewer": {"token": "${VIEWER_KEY}", "allow": ["windows/cua/screenshot"]},
-    "operator": {"token": "${OPERATOR_KEY}", "allow": ["windows/cua/*"]}
-  },
-  "toolAliases": {"windows/cua/screenshot": "capture"}
-}
+在 HTTPS 入口后部署单副本 Relay，透传 Authorization 头和 `/ws/` 的 WebSocket 升级请求。管理台、管理 API 和指标仅对私网开放。在「设备与服务 → 配对设备」生成配对码，在内网设备上使用相同的设备名执行以下命令，五分钟内输入一次性配对码。
+
+```sh
+./tunnel pair -name office -relay https://mcp.example.com -config office.local.yaml
 ```
 
-此时服务入口显示的工具名是 `capture`，授权规则仍使用 `screenshot`。网关不会在这个视图中额外提供内置的 `status` 和 `restart` 工具。每份随机密钥至少 32 个字符，不能复用。示例中只有静态令牌和上游 HTTP 请求头的值支持 `${ENV_NAME}` 环境变量替换。
+配对命令写入 YAML 兼容的 JSON，不会覆盖已有文件。参考 [Agent 示例](examples/agent.yaml)填写 `servers`，再校验并启动。在「客户端与权限」签发客户端密钥，只授权需要的工具。
 
-## 接入内网设备
+```sh
+./tunnel validate -mode agent -config office.local.yaml
+./tunnel agent -config office.local.yaml
+```
 
-1. **公网 Relay**。连接和待处理请求保存在内存中，请运行单副本。在反向代理上启用 TLS，转发 `Authorization`、`/mcp` 及其子路径，并允许 `/ws` 升级到 WebSocket。示例只监听本机回环地址。如果容器位于 Ingress 后面，可将 `host` 改为 `0.0.0.0` 并限制直接访问端口。
-2. **内网 Agent**。将 `relay` 改为公网 HTTPS 根地址，例如 `https://mcp.example.com`。Agent 自动添加 `/ws` 并通过 WSS 连接。上游服务仍使用内网地址。接入 stdio 时，可在 `servers` 下添加 `"files": {"command": ["node", "/opt/files/server.js"]}`，再单独授予访问权限。
-3. **外网客户端**。使用类似 `https://mcp.example.com/mcp/windows/cua` 的地址。客户端只需要自己的 API Key。按进程分别注入所需凭据，轮换或吊销密钥后重启 Relay，并更新受影响的客户端或 Agent。
+## 部署与开发
 
-## OAuth 与上游兼容性
+- [Compose](compose.yaml) · [K3s](deploy/k3s.yaml) · [Helm](deploy/chart) · [systemd](deploy/tunnel-agent.service) · [launchd](deploy/io.tunnel.agent.plist) · [Windows](deploy/agent.ps1)
+- [配置 Schema](examples/config.schema.json) · [运维说明和已知限制](docs/operations.md) · [自动构建](.github/workflows/ci.yaml)
+- `go vet ./...` · `go test -race ./...` · `go test -bench . -benchmem` · `./scripts/build.sh`
 
-原有 OAuth 部署可以保留 `auth.issuer` 和会话模式。使用原有 OAuth Agent 配置运行 `node dist/index.js` 时，仍由 Stub 和 Daemon 管理会话。使用 `agent` 子命令可独立常驻运行。OAuth 首次登录仍需要浏览器。
-
-在混合部署中，可在 Relay 顶层添加 `"oidcAccess": {"user-id": ["windows/cua/screenshot"]}`，将指定用户切换到静态设备视图。用户 ID 应与 `userClaim` 对应，默认取 `sub`。未映射用户继续访问自己的 OAuth 设备，并沿用原有命名规则。详见 [OAuth 身份服务配置指南（英文）](docs/oauth.md)。
-
-## 常见问题
-
-| 现象 | 排查方法 |
-| --- | --- |
-| HTTP 401 | 检查客户端密钥和代理是否转发了 Bearer 认证头。 |
-| HTTP 403 | 检查授权规则是否包含请求的设备和服务。 |
-| 工具列表为空 | 检查 Agent 是否在线、上游凭据是否正确，以及授权规则中的原始工具名是否匹配。 |
-
-## 开发与许可
-
-在仓库根目录执行 `npm run build`、`npm run lint` 和 `npm test`。本项目基于 [domdomegg/mcp-local-tunnel](https://github.com/domdomegg/mcp-local-tunnel) 二次开发，采用 [MIT 许可证](LICENSE)。
+网关设计源自 [domdomegg/mcp-local-tunnel](https://github.com/domdomegg/mcp-local-tunnel)，采用 [MIT 许可证](LICENSE)。

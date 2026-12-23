@@ -1,0 +1,15 @@
+[Unit]
+Description=MCP Tunnel Agent
+After=network-online.target
+
+[Service]
+User=tunnel
+WorkingDirectory=/etc/tunnel
+ExecStart=/usr/local/bin/tunnel agent -config /etc/tunnel/agent.yaml
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

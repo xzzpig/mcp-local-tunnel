@@ -1,333 +1,123 @@
 # mcp-local-tunnel
 
-**Self-hosted gateway (fork)** · [独立 Agent、API Key 与分级路由配置](examples/gateway/README.md) · The upstream OAuth workflow below remains available.
+English · [简体中文](README.zh-CN.md)
 
-> Expose local [MCP servers](https://modelcontextprotocol.io/) to remote clients — without opening ports.
+**A self-hosted MCP gateway for private networks.** Run a Relay on a reachable host and an Agent next to your MCP servers. The Agent opens an outbound WebSocket, so the private network needs no inbound ports. Remote clients use standard Streamable HTTP to discover and call tools.
 
-Want to use local tools like [shell-exec-mcp](https://github.com/domdomegg/shell-exec-mcp), [computer-use-mcp](https://github.com/domdomegg/computer-use-mcp), or [filesystem-mcp](https://github.com/domdomegg/filesystem-mcp) from a remote MCP client like Claude.ai? Normally you'd need port forwarding, a static IP, or a VPN. mcp-local-tunnel removes all of that.
-
-You run a **relay** on a server with a public URL, and an **agent** on your local machine. The agent connects outward to the relay over WebSocket — no inbound ports needed. The relay exposes a standard [streamable HTTP](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#streamable-http) MCP endpoint with [OAuth 2.1](https://modelcontextprotocol.io/specification/2025-06-18/basic/authorization) auth, so any MCP client can connect to it.
-
-```
-MCP client (Claude.ai, Cursor, etc.)
-    |
-    v
-relay (tunnel.example.com)            you host this
-    ^
-    | outbound WebSocket
-    |
-agent (npx mcp-local-tunnel)          your laptop
-    |
-    v
-local MCP servers                     stdio or HTTP
+```mermaid
+flowchart LR
+    C[MCP Client] -->|HTTPS /mcp| R[Relay]
+    A[Agent] -->|WSS /ws| R
+    A -->|Streamable HTTP| H[HTTP MCP Server]
+    A -->|stdio| S[Local MCP Process]
 ```
 
-Both the relay and agent are the same `mcp-local-tunnel` package — you just set `"mode": "relay"` or `"mode": "agent"` in the config. It also works as an upstream in [mcp-aggregator](https://github.com/domdomegg/mcp-aggregator) — the aggregator just sees another MCP server with tools.
+One Agent can connect multiple HTTP and stdio servers. Give each client its own API key and choose which tools it can see and call. Static credentials work without a database, browser login or external identity provider.
 
-## Usage
+## Quick start on one machine
 
-### Relay
+The [Relay](examples/gateway/relay.json) and [Agent](examples/gateway/agent.json) examples expose one tool, `screenshot`, from an **existing** MCP server at `http://127.0.0.1:8000/mcp`. The names `windows` and `cua` identify the device and service. You can run the example on any OS. If your server differs, change the URL in the Agent file and the original tool name in the Relay’s `allow` list.
 
-Set `MCP_LOCAL_TUNNEL_CONFIG` to a JSON config object and run:
+### 1. Build this fork
 
-```bash
-MCP_LOCAL_TUNNEL_CONFIG='{
-  "mode": "relay",
-  "auth": {"issuer": "https://auth.example.com"}
-}' npx -y mcp-local-tunnel
+Use Node.js 24 LTS and npm. The upstream npm package and container image lack this fork’s gateway extensions. Run these commands in Bash.
+
+```sh
+git clone --branch feat/self-hosted-gateway https://github.com/xzzpig/mcp-local-tunnel.git
+cd mcp-local-tunnel
+npm ci
+npm run build
 ```
 
-This starts an HTTP MCP server on localhost:3000. MCP clients connect to `/mcp` with OAuth. Agents connect to `/ws` with a bearer token.
+### 2. Start the Relay and Agent
 
-<details>
-<summary>Other configuration methods</summary>
+Run the following blocks in the **same shell** from the repository root. Generate separate credentials for the device and client. Set `CUA_TOKEN` to the credential your local server already accepts. If it needs no authentication, remove `headers` from the Agent JSON and skip the read and printf commands.
 
-The env var can also point to a file path:
+```sh
+device_key=$(openssl rand -hex 32)
+client_key=$(openssl rand -hex 32)
+read -rs -p 'CUA_TOKEN> ' upstream_key
+printf '\n'
 
-```bash
-MCP_LOCAL_TUNNEL_CONFIG=/path/to/config.json npx -y mcp-local-tunnel
+WINDOWS_AGENT_TOKEN="$device_key" PI_CLIENT_TOKEN="$client_key" \
+  node dist/index.js relay --config examples/gateway/relay.json &
+relay_pid=$!
+
+WINDOWS_AGENT_TOKEN="$device_key" CUA_TOKEN="$upstream_key" \
+  node dist/index.js agent --config examples/gateway/agent.json &
+agent_pid=$!
 ```
 
-Or create `mcp-local-tunnel.config.json` in the working directory — it's picked up automatically:
+### 3. Verify discovery
 
-```bash
-npx -y mcp-local-tunnel
+Wait for the Agent to report its tools. This request lists the tools without taking a screenshot.
+
+```sh
+curl -sS http://127.0.0.1:3000/mcp/windows/cua \
+  -H "Authorization: Bearer $client_key" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
 
-</details>
+Look for `screenshot` in `result.tools`. To connect an MCP client, select Streamable HTTP, use the same URL and send the client key as a Bearer token on every request. When finished, stop both processes.
 
-<details>
-<summary>Running with Docker</summary>
-
-```bash
-docker run -e 'MCP_LOCAL_TUNNEL_CONFIG={"mode":"relay","auth":{"issuer":"..."}}' -p 3000:3000 ghcr.io/domdomegg/mcp-local-tunnel
+```sh
+kill "$agent_pid" "$relay_pid"
+unset device_key client_key upstream_key agent_pid relay_pid
 ```
 
-</details>
+## Choose an endpoint
 
-### Agent
+The route determines the tool name. Connecting another device leaves existing names unchanged.
 
-```bash
-MCP_LOCAL_TUNNEL_CONFIG='{
-  "mode": "agent",
-  "relay": "tunnel.example.com",
-  "servers": {
-    "shell": {"command": ["npx", "-y", "shell-exec-mcp"]},
-    "computer": {"command": ["npx", "-y", "computer-use-mcp"]},
-    "filesystem": {"command": ["npx", "-y", "filesystem-mcp"]}
-  }
-}' npx -y mcp-local-tunnel
-```
+| Endpoint | Authorized scope | Example tool name |
+| --- | --- | --- |
+| `/mcp` | All devices | `windows__cua__screenshot` |
+| `/mcp/windows` | One device | `cua__screenshot` |
+| `/mcp/windows/cua` | One service | `screenshot` |
 
-On first run, the agent opens your browser for login (same identity provider as the relay). After authenticating, the token is cached in `~/.config/mcp-local-tunnel/` so subsequent runs connect immediately.
+## Control access
 
-The agent spawns the configured local MCP servers, connects to the relay, and registers all their tools. Remote clients see tools like `shell__execute` and `computer__computer` — namespaced by server name.
-
-When used as an MCP server in tools like Claude Code or opencode, the agent runs as a background daemon. Multiple sessions share a single relay connection — the daemon stays alive as long as at least one session exists, and shuts down automatically after the last session ends. Daemon logs are written to `~/.config/mcp-local-tunnel/logs/`.
-
-If the agent disconnects (laptop sleeps, network drops), it automatically reconnects with exponential backoff.
-
-### Config
-
-Both modes use the same config loading: `MCP_LOCAL_TUNNEL_CONFIG` env var (JSON string or file path), or `mcp-local-tunnel.config.json` in the working directory.
-
-#### Shared
-
-| Field | Required | Description |
-|-------|----------|-------------|
-| `mode` | Yes | `"relay"` or `"agent"`. |
-
-#### Relay mode
-
-Only `mode` and `auth.issuer` are required. Everything else has sensible defaults.
-
-| Field | Required | Description |
-|-------|----------|-------------|
-| `auth.issuer` | Yes | Your login provider's URL. Must support [OpenID Connect discovery](https://openid.net/specs/openid-connect-discovery-1_0.html). |
-| `auth.clientId` | No | Client ID registered with your login provider. Defaults to `"mcp-local-tunnel"`. |
-| `auth.clientSecret` | No | Client secret. Omit for public clients. |
-| `auth.scopes` | No | Scopes to request during login. Defaults to `["openid"]`. |
-| `auth.userClaim` | No | Which field from the login token identifies the user. Defaults to `"sub"`. |
-| `port` | No | Port to listen on. Defaults to `3000`. |
-| `host` | No | Host to bind to. Defaults to `"::"`. |
-| `issuerUrl` | No | Public URL of this server. Required when behind a reverse proxy. |
-| `secret` | No | Signing key for tokens. Random if not set. Set a fixed value to survive restarts. |
-| `allowedRedirectUris` | No | Hosted client redirect URIs that get a code without confirmation (loopback and native app URIs always do). Others see a page naming where their access is going first. Defaults to well-known hosted client callbacks (Claude, ChatGPT, Cursor; see `src/redirect-uri.ts`); setting this replaces the defaults. A trailing `*` matches any suffix. |
-
-A full relay example:
+The Relay checks `allow` on both `tools/list` and `tools/call`. Each rule uses `device/service/originalTool`. A whole segment can be `*`. An empty array grants nothing. This Relay configuration gives one client a single tool and another every tool from the same service.
 
 ```json
 {
   "mode": "relay",
-  "auth": {
-    "issuer": "https://keycloak.example.com/realms/myrealm",
-    "clientId": "mcp-local-tunnel",
-    "clientSecret": "optional-secret"
+  "host": "127.0.0.1",
+  "agents": {
+    "windows": {"token": "${WINDOWS_AGENT_TOKEN}"}
   },
-  "port": 3000,
-  "host": "0.0.0.0",
-  "issuerUrl": "https://tunnel.example.com",
-  "secret": "some-persistent-secret"
+  "clients": {
+    "viewer": {"token": "${VIEWER_KEY}", "allow": ["windows/cua/screenshot"]},
+    "operator": {"token": "${OPERATOR_KEY}", "allow": ["windows/cua/*"]}
+  },
+  "toolAliases": {"windows/cua/screenshot": "capture"}
 }
 ```
 
-#### Agent mode
+Here the service endpoint advertises `capture`. Permissions still use `screenshot`. The gateway adds no built-in `status` or `restart` tools to this view. Use distinct random keys of at least 32 characters. Only static tokens and upstream HTTP header values expand `${ENV_NAME}` in these examples.
 
-Only `mode`, `relay`, and `servers` are required.
+## Connect a private network
 
-| Field | Required | Description |
-|-------|----------|-------------|
-| `relay` | Yes | Domain of the relay server (e.g. `tunnel.example.com`). The agent connects to `wss://<relay>/ws`. |
-| `name` | No | Name for this device. Defaults to the machine hostname. Used to distinguish multiple devices per user. |
-| `servers` | Yes | Map of local MCP servers to expose. Keys become tool name prefixes. |
-| `servers.<name>.command` | — | Command array to spawn a stdio MCP server (e.g. `["npx", "-y", "shell-exec-mcp"]`). |
-| `servers.<name>.url` | — | URL of an already-running HTTP MCP server. Provide either `command` or `url`, not both. |
-| `servers.<name>.env` | No | Extra environment variables to set when spawning the command. |
+1. **Relay** — Run one replica. Connections and pending requests live in memory. Terminate TLS at a reverse proxy, forward `Authorization`, route `/mcp` and its subpaths, and allow WebSocket upgrades on `/ws`. The sample binds to loopback. For a container behind an ingress, set `host` to `0.0.0.0` and restrict direct access to the port.
+2. **Agent** — Set `relay` to the public HTTPS root, such as `https://mcp.example.com`. The Agent adds `/ws` and connects over WSS. Keep the upstream URL private. For stdio, add an entry like `"files": {"command": ["node", "/opt/files/server.js"]}` under `servers` and grant access separately.
+3. **Client** — Use a URL such as `https://mcp.example.com/mcp/windows/cua`. Give the client only its own API key. Store each credential with the processes that need it. Restart the Relay after rotating or revoking keys and update the affected clients or Agents.
 
-A full agent example:
+## OAuth and compatibility
 
-```json
-{
-  "mode": "agent",
-  "relay": "tunnel.example.com",
-  "name": "my-laptop",
-  "servers": {
-    "shell": {
-      "command": ["npx", "-y", "shell-exec-mcp"]
-    },
-    "computer": {
-      "command": ["npx", "-y", "computer-use-mcp"]
-    },
-    "filesystem": {
-      "command": ["npx", "-y", "filesystem-mcp"]
-    }
-  }
-}
-```
+Existing OAuth setups can keep `auth.issuer` and the original session-based Agent. Running `node dist/index.js` with an OAuth Agent configuration retains the Stub and Daemon workflow. The `agent` subcommand runs independently of local sessions. OAuth still requires browser login on first use.
 
-### Login provider examples
+In mixed deployments, add `"oidcAccess": {"user-id": ["windows/cua/screenshot"]}` to the Relay to switch that identity to the static device view. Match the configured `userClaim` (default `sub`). Unmapped users retain their own OAuth devices and the original naming rules. See the [OAuth provider guide](docs/oauth.md).
 
-<details>
-<summary>Google Workspace</summary>
+## Troubleshooting
 
-```json
-{
-  "mode": "relay",
-  "auth": {
-    "issuer": "https://accounts.google.com",
-    "clientId": "...",
-    "clientSecret": "..."
-  }
-}
-```
+| Symptom | What to check |
+| --- | --- |
+| HTTP 401 | Check the client key and whether the proxy forwards the Bearer header. |
+| HTTP 403 | Check whether any rule grants access to the requested device and service. |
+| Empty tool list | Check Agent connectivity, upstream credentials and the original tool name in the rule. |
 
-Create OAuth 2.0 credentials in the [Google Cloud Console](https://console.cloud.google.com/apis/credentials). Choose "Web application", add `https://<relay-host>/callback` as an authorized redirect URI. To restrict access to your organization, configure the OAuth consent screen as "Internal".
+## Development
 
-</details>
-
-<details>
-<summary>Microsoft Entra ID</summary>
-
-```json
-{
-  "mode": "relay",
-  "auth": {
-    "issuer": "https://login.microsoftonline.com/<tenant-id>/v2.0",
-    "clientId": "...",
-    "clientSecret": "..."
-  }
-}
-```
-
-Register an application in the [Azure portal](https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps). Add `https://<relay-host>/callback` as a redirect URI under "Web". Create a client secret under "Certificates & secrets". Replace `<tenant-id>` with your directory (tenant) ID.
-
-</details>
-
-<details>
-<summary>Okta</summary>
-
-```json
-{
-  "mode": "relay",
-  "auth": {
-    "issuer": "https://your-org.okta.com",
-    "clientId": "...",
-    "clientSecret": "..."
-  }
-}
-```
-
-Create a Web Application in Okta. Set the sign-in redirect URI to `https://<relay-host>/callback`. The issuer URL is your Okta org URL (or a custom authorization server URL if you use one).
-
-</details>
-
-<details>
-<summary>Keycloak</summary>
-
-```json
-{
-  "mode": "relay",
-  "auth": {
-    "issuer": "https://keycloak.example.com/realms/myrealm",
-    "clientSecret": "..."
-  }
-}
-```
-
-Create an OpenID Connect client in your Keycloak realm with client ID `mcp-local-tunnel` (or set `auth.clientId` to match). Set the redirect URI to `https://<relay-host>/callback`. Users are identified by `sub` (Keycloak user ID) by default. Set `auth.userClaim` to `preferred_username` to match by username instead.
-
-</details>
-
-<details>
-<summary>Auth0</summary>
-
-```json
-{
-  "mode": "relay",
-  "auth": {
-    "issuer": "https://your-tenant.auth0.com",
-    "clientId": "...",
-    "clientSecret": "..."
-  }
-}
-```
-
-Create a Regular Web Application in Auth0. Add `https://<relay-host>/callback` as an allowed callback URL. Set `auth.clientId` to the Auth0 application's client ID. The `sub` claim in Auth0 is typically prefixed with the connection type (e.g. `auth0|abc123`).
-
-</details>
-
-<details>
-<summary>Authentik</summary>
-
-```json
-{
-  "mode": "relay",
-  "auth": {
-    "issuer": "https://authentik.example.com/application/o/myapp/",
-    "clientSecret": "...",
-    "userClaim": "preferred_username"
-  }
-}
-```
-
-Create an OAuth2/OpenID Provider in Authentik with client ID `mcp-local-tunnel` (or set `auth.clientId` to match). Set the redirect URI to `https://<relay-host>/callback`.
-
-</details>
-
-<details>
-<summary>Home Assistant (via hass-oidc-provider)</summary>
-
-Home Assistant doesn't natively support OpenID Connect. Use [hass-oidc-provider](https://github.com/domdomegg/hass-oidc-provider) to bridge the gap — it runs alongside Home Assistant and adds the missing pieces.
-
-```json
-{
-  "mode": "relay",
-  "auth": {
-    "issuer": "https://hass-oidc-provider.example.com"
-  }
-}
-```
-
-Point `auth.issuer` at your hass-oidc-provider instance (not Home Assistant directly). The `sub` claim is the Home Assistant user ID. No `clientId` or `clientSecret` needed.
-
-</details>
-
-### Meta tools
-
-The relay exposes two built-in tools:
-
-- **`status`** — Shows whether an agent is connected, its device name, uptime, and available tools.
-- **`restart`** — Tells connected agents to restart their local MCP server processes. Useful if a server is stuck or its configuration has changed.
-
-These are always available, even when no agent is connected.
-
-### Multiple devices
-
-If you run agents on multiple machines, the `name` field distinguishes them. Tools are prefixed with the device name when multiple devices are connected:
-
-```
-laptop__shell__execute
-desktop__shell__execute
-```
-
-When only one device is connected, the device prefix is omitted.
-
-## Contributing
-
-Pull requests are welcomed on GitHub! To get started:
-
-1. Install Git and Node.js
-2. Clone the repository
-3. Install dependencies with `npm install`
-4. Run `npm run test` to run tests
-5. Build with `npm run build`
-
-## Releases
-
-Versions follow the [semantic versioning spec](https://semver.org/).
-
-To release:
-
-1. Use `npm version <major | minor | patch>` to bump the version
-2. Run `git push --follow-tags` to push with tags
-3. Wait for GitHub Actions to publish to the NPM registry and GHCR (Docker).
+Run `npm run build`, `npm run lint` and `npm test` from the repository root. This fork builds on [domdomegg/mcp-local-tunnel](https://github.com/domdomegg/mcp-local-tunnel) under the [MIT License](LICENSE).

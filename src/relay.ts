@@ -5,8 +5,8 @@ import {createRelayApp} from './relay-server.js';
 import type {RelayConfig} from './types.js';
 
 export const startRelay = (config: RelayConfig): void => {
-	const oidcClient = new OidcClient(config.auth);
-	const provider = new TunnelOAuthProvider(oidcClient, config);
+	const oidcClient = config.auth && new OidcClient(config.auth);
+	const provider = oidcClient && new TunnelOAuthProvider(oidcClient, config);
 	const connectionManager = new ConnectionManager();
 	const {app, attachWebSocket} = createRelayApp(config, provider, oidcClient, connectionManager);
 
@@ -14,7 +14,7 @@ export const startRelay = (config: RelayConfig): void => {
 	const host = config.host ?? '::';
 	const server = app.listen(port, host, () => {
 		console.log(`mcp-local-tunnel relay listening on ${host}:${port}`);
-		console.log(`Auth: ${config.auth.issuer}`);
+		console.log(`Auth: ${config.auth?.issuer ?? 'static tokens'}`);
 	});
 
 	attachWebSocket(server);

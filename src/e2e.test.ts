@@ -9,12 +9,14 @@ import {
 import type {Server as HttpServer} from 'node:http';
 import {OidcClient} from './oidc-client';
 import {TunnelOAuthProvider} from './oauth-provider';
+import {gatewayId} from './gateway';
 import {ConnectionManager} from './connection-manager';
 import {createRelayApp} from './relay-server';
 import {seal, deriveKey} from './crypto';
 
 // ── Relay setup ────────────────────────────────────────────────
 
+const agentKey = randomBytes(32).toString('hex');
 const RELAY_SECRET = 'e2e-test-secret';
 const RELAY_PORT = 19876;
 const RELAY_HOST = '127.0.0.1';
@@ -26,12 +28,12 @@ let relayServer: HttpServer;
 let connectionManager: ConnectionManager;
 let tokenCachePath: string;
 
-const mintAccessToken = (): string => {
+const mintAccessToken = (userId = 'e2e-test-user'): string => {
 	const key = deriveKey(RELAY_SECRET);
 	return seal({
 		type: 'access',
 		clientId: 'mcp-local-tunnel-agent',
-		userId: 'e2e-test-user',
+		userId,
 		scopes: ['openid'],
 		expiresAt: Date.now() + TOKEN_TTL_MS,
 	}, key);
@@ -60,6 +62,8 @@ beforeAll(async () => {
 		host: RELAY_HOST,
 		issuerUrl: RELAY_URL,
 		secret: RELAY_SECRET,
+		agents: {standalone: {token: agentKey}},
+		oidcAccess: {'gateway-user': ['standalone/*/*']},
 	};
 	const oidcClient = new OidcClient(relayConfig.auth);
 	const provider = new TunnelOAuthProvider(oidcClient, relayConfig);
@@ -518,3 +522,31 @@ test('many concurrent stubs share one daemon', async () => {
 	await Promise.all(stubs.map(async (s) => waitForExit(s)));
 	await waitForAgentDisconnect(id);
 }, 30_000);
+
+test('standalone CLI works alongside OAuth without stdin and stops on SIGTERM', async () => {
+	const path = join(CONFIG_DIR, `standalone-${randomBytes(8).toString('hex')}.json`);
+	configPaths.push(path);
+	writeFileSync(path, JSON.stringify({
+		mode: 'agent', relay: RELAY_URL, name: 'standalone',
+		auth: {type: 'token', token: agentKey}, servers: {},
+	}), {mode: 0o600});
+	const child = spawn(process.execPath, ['dist/index.js', 'agent', '--config', path], {stdio: 'ignore'});
+	children.push(child);
+	await expect.poll(() => connectionManager.getConnectionsForUser(gatewayId)[0]?.name, {timeout: 5000}).toBe('standalone');
+	const exited = waitForExit(child);
+	child.kill('SIGTERM');
+	expect(await exited).toBe(0);
+	await expect.poll(() => connectionManager.getConnectionsForUser(gatewayId)).toHaveLength(0);
+}, 10_000);
+
+test('only explicitly mapped OAuth users can select token devices', async () => {
+	const list = async (user: string) => fetch(`${RELAY_URL}/mcp/standalone`, {
+		method: 'POST',
+		headers: {Authorization: `Bearer ${mintAccessToken(user)}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream'},
+		body: JSON.stringify({
+			jsonrpc: '2.0', id: 1, method: 'tools/list', params: {},
+		}),
+	});
+	expect((await list('gateway-user')).status).toBe(200);
+	expect((await list('e2e-test-user')).status).toBe(403);
+});

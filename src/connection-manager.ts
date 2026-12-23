@@ -1,8 +1,9 @@
 import {randomUUID} from 'node:crypto';
 import type WebSocket from 'ws';
-import type {ToolDef, WsMessage} from './types.js';
+import {toolListSchema, type ToolDef, type WsMessage} from './types.js';
 
 type PendingRequest = {
+	conn: AgentConnection;
 	resolve: (result: unknown) => void;
 	reject: (err: Error) => void;
 	timer: ReturnType<typeof setTimeout>;
@@ -52,8 +53,9 @@ export class ConnectionManager {
 			try {
 				const msg = JSON.parse(data.toString()) as WsMessage;
 				this.handleMessage(conn, msg);
-			} catch (err) {
-				console.error('Failed to parse WebSocket message:', err);
+			} catch {
+				console.error('Failed to parse WebSocket message');
+				ws.close(1008);
 			}
 		});
 
@@ -72,6 +74,12 @@ export class ConnectionManager {
 
 		const existing = this.connections.get(userId) ?? [];
 		// Replace existing connection with same name
+		const previous = existing.find((c) => c.name === name);
+		if (previous) {
+			this.removeConnection(previous);
+			previous.ws.close(1000, 'Replaced');
+		}
+
 		const filtered = existing.filter((c) => c.name !== name);
 		filtered.push(conn);
 		this.connections.set(userId, filtered);
@@ -124,7 +132,9 @@ export class ConnectionManager {
 				reject(new Error('Request timed out'));
 			}, REQUEST_TIMEOUT_MS);
 
-			this.pending.set(id, {resolve, reject, timer});
+			this.pending.set(id, {
+				conn, resolve, reject, timer,
+			});
 			conn.ws.send(JSON.stringify(msg));
 		});
 	}
@@ -138,6 +148,14 @@ export class ConnectionManager {
 	}
 
 	private removeConnection(conn: AgentConnection): void {
+		for (const [id, request] of this.pending) {
+			if (request.conn === conn) {
+				clearTimeout(request.timer);
+				this.pending.delete(id);
+				request.reject(new Error('Agent disconnected'));
+			}
+		}
+
 		const existing = this.connections.get(conn.userId);
 		if (!existing) {
 			return;
@@ -155,14 +173,14 @@ export class ConnectionManager {
 
 	private handleMessage(conn: AgentConnection, msg: WsMessage): void {
 		if (msg.type === 'tools') {
-			conn.tools = msg.tools;
+			conn.tools = toolListSchema.parse(msg.tools);
 			console.log(`Agent "${conn.name}" registered ${msg.tools.length} tools`);
 			return;
 		}
 
 		if (msg.type === 'response' || msg.type === 'error') {
 			const req = this.pending.get(msg.id);
-			if (!req) {
+			if (!req || req.conn !== conn) {
 				return;
 			}
 

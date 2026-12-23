@@ -13,18 +13,18 @@ import type {ConnectionManager} from './connection-manager.js';
 import type {RelayConfig} from './types.js';
 import {createRelayMcpServer} from './relay-mcp-server.js';
 import {renderErrorPage, renderRedirectConfirmPage} from './pages.js';
+import {createGatewayServer, gatewayId, matchesToken} from './gateway.js';
 import {checkRedirectUri} from './redirect-uri.js';
 
 const getString = (value: unknown): string | undefined =>
 	typeof value === 'string' ? value : undefined;
 
-export const createRelayApp = (
+const mountOAuth = (
+	app: express.Express,
 	config: RelayConfig,
 	provider: TunnelOAuthProvider,
 	oidcClient: OidcClient,
-	connectionManager: ConnectionManager,
-): {app: express.Express; attachWebSocket: (server: HttpServer) => void} => {
-	const app = express();
+) => {
 	const getBaseUrl = () => config.issuerUrl ?? `http://localhost:${config.port ?? 3000}`;
 	const issuerUrl = new URL(getBaseUrl());
 	const mcpUrl = new URL('/mcp', issuerUrl);
@@ -122,16 +122,43 @@ export const createRelayApp = (
 		}
 	});
 
-	// Protected MCP endpoint
-	const bearerAuth = requireBearerAuth({
+	return requireBearerAuth({
 		verifier: provider,
 		resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(mcpUrl),
 	});
+};
 
-	app.all('/mcp', bearerAuth, async (req, res) => {
+export const createRelayApp = (
+	config: RelayConfig,
+	provider: TunnelOAuthProvider | undefined,
+	oidcClient: OidcClient | undefined,
+	connectionManager: ConnectionManager,
+): {app: express.Express; attachWebSocket: (server: HttpServer) => void} => {
+	const app = express();
+	const bearerAuth = provider && oidcClient && mountOAuth(app, config, provider, oidcClient);
+	const clients = Object.values(config.clients ?? {});
+	const routes = ['/mcp', '/mcp/:device', '/mcp/:device/:service'];
+	app.all(routes, (req, res, next) => {
+		const token = /^Bearer (.+)$/i.exec(req.headers.authorization ?? '')?.[1];
+		const client = token && clients.find((item) => matchesToken(item.token, token));
+		if (client) {
+			res.locals.allow = client.allow;
+			next();
+		} else if (bearerAuth) {
+			bearerAuth(req, res, next);
+		} else {
+			res.set('WWW-Authenticate', 'Bearer').sendStatus(401);
+		}
+	}, async (req, res) => {
 		const userId = getString(req.auth?.extra?.userId);
-		if (!userId) {
-			res.status(401).json({error: 'Missing user identity'});
+		const {device, service} = req.params as {device?: string; service?: string};
+		const allow = res.locals.allow as string[] | undefined
+			?? (userId && config.oidcAccess && Object.hasOwn(config.oidcAccess, userId) ? config.oidcAccess[userId] : undefined);
+		const server = allow
+			? createGatewayServer(connectionManager, {device, service}, allow, config.toolAliases)
+			: userId && userId !== gatewayId && !device ? createRelayMcpServer(connectionManager, userId) : undefined;
+		if (!server) {
+			res.sendStatus(403);
 			return;
 		}
 
@@ -139,7 +166,9 @@ export const createRelayApp = (
 			enableJsonResponse: true,
 		});
 
-		const server = createRelayMcpServer(connectionManager, userId);
+		res.once('close', () => {
+			void server.close();
+		});
 		await server.connect(transport as unknown as Transport);
 
 		await transport.handleRequest(req, res);
@@ -150,38 +179,43 @@ export const createRelayApp = (
 		const wss = new WebSocketServer({noServer: true});
 
 		httpServer.on('upgrade', async (req, socket, head) => {
-			if (req.url?.startsWith('/ws')) {
-				// Extract bearer token from query param or header
-				const url = new URL(req.url, `http://${req.headers.host}`);
-				const token = url.searchParams.get('token')
-					?? req.headers.authorization?.replace(/^Bearer /i, '');
-				const name = url.searchParams.get('name') ?? 'default';
-
-				if (!token) {
-					socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+			try {
+				const url = new URL(req.url ?? '/', 'http://localhost');
+				if (url.pathname !== '/ws') {
 					socket.destroy();
 					return;
 				}
 
-				try {
-					const authInfo = await provider.verifyAccessToken(token);
-					const userId = getString(authInfo.extra?.userId);
-					if (!userId) {
-						socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-						socket.destroy();
-						return;
+				const header = /^Bearer (.+)$/i.exec(req.headers.authorization ?? '')?.[1];
+				const name = url.searchParams.get('name') ?? 'default';
+				const agent = config.agents && Object.hasOwn(config.agents, name) ? config.agents[name] : undefined;
+				let userId: string | undefined;
+				if (agent && header && matchesToken(agent.token, header)) {
+					userId = gatewayId;
+				} else if (provider) {
+					// Older OAuth agents used query parameters.
+					const token = header ?? url.searchParams.get('token');
+					if (token) {
+						const info = await provider.verifyAccessToken(token);
+						const identity = getString(info.extra?.userId);
+						if (identity !== gatewayId) {
+							userId = identity;
+						}
 					}
-
-					wss.handleUpgrade(req, socket, head, (ws) => {
-						connectionManager.addConnection(ws, userId, name);
-					});
-				} catch {
-					socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-					socket.destroy();
 				}
-			} else {
-				socket.destroy();
+
+				const owner = userId;
+				if (owner) {
+					wss.handleUpgrade(req, socket, head, (ws) => {
+						connectionManager.addConnection(ws, owner, name);
+					});
+					return;
+				}
+			} catch {
+				// Do not log credentials.
 			}
+
+			socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
 		});
 	};
 

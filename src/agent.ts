@@ -63,10 +63,12 @@ export const startAgent = async (config: AgentConfig): Promise<AgentHandle> => {
 					transport = new StdioClientTransport({
 						command: cmd!,
 						args,
-						env: {...process.env, ...entry.env} as Record<string, string>,
+						env: config.auth ? entry.env ?? {} : {...process.env, ...entry.env} as Record<string, string>,
 					});
 				} else if (entry.url) {
-					transport = new StreamableHTTPClientTransport(new URL(entry.url));
+					transport = new StreamableHTTPClientTransport(new URL(entry.url), {
+						requestInit: {headers: entry.headers ?? {}},
+					});
 				} else {
 					throw new Error(`Server "${serverName}" must have either "command" or "url"`);
 				}
@@ -141,15 +143,15 @@ export const startAgent = async (config: AgentConfig): Promise<AgentHandle> => {
 		let servers = await spawnServers();
 		let tools = await collectTools(servers);
 
-		const token = await getAccessToken(config.relay);
+		const token = config.auth?.token ?? await getAccessToken(config.relay);
 
 		const wsUrl = new URL(relayUrl);
 		wsUrl.searchParams.set('name', name);
-		wsUrl.searchParams.set('token', token);
+		wsUrl.searchParams.delete('token');
 
 		console.log(`Connecting to ${config.relay} as "${name}"...`);
 
-		const ws = new WebSocket(wsUrl.toString());
+		const ws = new WebSocket(wsUrl.toString(), {headers: {Authorization: `Bearer ${token}`}});
 
 		let pingInterval: ReturnType<typeof setInterval> | undefined;
 		let pongTimeout: ReturnType<typeof setTimeout> | undefined;
@@ -216,7 +218,11 @@ export const startAgent = async (config: AgentConfig): Promise<AgentHandle> => {
 			}
 		});
 
-		ws.on('close', () => {
+		ws.on('close', (code, reason) => {
+			if (code === 1000 && reason.toString() === 'Replaced') {
+				shouldReconnect = false;
+			}
+
 			if (pingInterval) {
 				clearInterval(pingInterval);
 				pingInterval = undefined;
@@ -233,7 +239,9 @@ export const startAgent = async (config: AgentConfig): Promise<AgentHandle> => {
 			if (shouldReconnect) {
 				console.log(`Reconnecting in ${reconnectDelay / 1000}s...`);
 				setTimeout(() => {
-					void connect();
+					if (shouldReconnect) {
+						void connect();
+					}
 				}, reconnectDelay);
 				reconnectDelay = Math.min(reconnectDelay * 2, MAX_RECONNECT_DELAY_MS);
 			}

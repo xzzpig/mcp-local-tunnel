@@ -1,5 +1,7 @@
 # mcp-local-tunnel
 
+**Self-hosted gateway (fork)** · [独立 Agent、API Key 与分级路由配置](examples/gateway/README.md) · The upstream OAuth workflow below remains available.
+
 > Expose local [MCP servers](https://modelcontextprotocol.io/) to remote clients — without opening ports.
 
 Want to use local tools like [shell-exec-mcp](https://github.com/domdomegg/shell-exec-mcp), [computer-use-mcp](https://github.com/domdomegg/computer-use-mcp), or [filesystem-mcp](https://github.com/domdomegg/filesystem-mcp) from a remote MCP client like Claude.ai? Normally you'd need port forwarding, a static IP, or a VPN. mcp-local-tunnel removes all of that.

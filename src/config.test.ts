@@ -8,7 +8,7 @@ test('parses valid relay config', () => {
 	}));
 	expect(config.mode).toBe('relay');
 	if (config.mode === 'relay') {
-		expect(config.auth.issuer).toBe('https://auth.example.com');
+		expect(config.auth?.issuer).toBe('https://auth.example.com');
 	}
 });
 
@@ -62,6 +62,6 @@ test('applies relay config defaults', () => {
 	if (config.mode === 'relay') {
 		expect(config.port).toBeUndefined();
 		expect(config.host).toBeUndefined();
-		expect(config.auth.clientId).toBeUndefined();
+		expect(config.auth?.clientId).toBeUndefined();
 	}
 });
